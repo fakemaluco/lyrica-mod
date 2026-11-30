@@ -1,0 +1,33 @@
+{
+  "required": true,
+  "package": "dev.relaylyrics.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "HandledScreenAccessor",
+    "InventoryMouseDragMixin",
+    "WorldGlyphAtlasMixin",
+    "WorldLyricsLatePassMixin",
+    "JiCinematicLyricsMixin",
+    "KaraokeInputMixin",
+    "KaraokeKeyboardMixin",
+    "KaraokeScrollMixin",
+    "KaraokeCrosshairMixin",
+    "KaraokeGuiTargetMixin",
+    "KaraokeHiddenHudMixin",
+    "JiAfkSessionMixin",
+    "JiAfkMusicMixin",
+    "SimpleVoiceDuckingMixin",
+    "PlasmoVoiceDuckingMixin",
+    "XaeroMinimapAlignmentMixin",
+    "PresenceCameraMixin",
+    "WorldReactiveFovMixin",
+    "WorldReactiveSkyMixin",
+    "WorldReactiveFogMixin",
+    "GeminiWorldMixin",
+    "MusicPresenceTabMixin",
+    "MusicPresenceNameMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

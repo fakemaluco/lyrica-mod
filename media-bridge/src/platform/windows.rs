@@ -6,6 +6,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 use super::IntensityCapture;
 use crate::session_selection::{SessionCandidate, select_session};
@@ -17,7 +18,7 @@ use windows::Media::Control::{
 };
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    eConsole, eRender, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_SHAREMODE_SHARED,
     AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioCaptureClient, IAudioClient, IAudioSessionControl, IMMDeviceEnumerator,
     MMDeviceEnumerator,
 };
@@ -25,6 +26,17 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::Media::Audio::{
+    ActivateAudioInterfaceAsync, AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+    AudioSessionStateActive, DEVICE_STATE_ACTIVE, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioSessionControl2, IAudioSessionManager2, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+};
+use windows::Win32::System::Com::{BLOB, CoUninitialize, StructuredStorage::PROPVARIANT};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows::core::{AgileReference, HRESULT, Interface, Ref, implement};
 
 use windows::core::{PCWSTR, w};
 use windows_future::{AsyncStatus, IAsyncOperation};
@@ -40,7 +52,122 @@ unsafe impl Send for CaptureStream {}
 
 const FFT_SIZE: usize = 512;
 const BAND_COUNT: usize = 16;
-const POLL_MS: u64 = 50;
+const RHYTHM_POLL_MS: u64 = 50;
+const SYSTEM_POLL_MS: u64 = 12;
+const SYSTEM_STEREO_POINTS: usize = 192;
+
+pub fn qpc_100ns() -> Option<u64> {
+    static FREQUENCY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let frequency = (*FREQUENCY.get_or_init(|| {
+        let mut value = 0;
+        unsafe { QueryPerformanceFrequency(&mut value) }.ok()?;
+        u64::try_from(value).ok().filter(|value| *value != 0)
+    }))?;
+    let mut value = 0;
+    unsafe { QueryPerformanceCounter(&mut value) }.ok()?;
+    Some((u128::try_from(value).ok()? * 10_000_000 / u128::from(frequency)) as u64)
+}
+
+pub fn spotify_audio_pid() -> Option<u32> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        for index in 0..devices.GetCount().ok()? {
+            let Ok(manager) = devices.Item(index)
+                .and_then(|device| device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None))
+            else { continue };
+            let Ok(sessions) = manager.GetSessionEnumerator() else { continue };
+            for index in 0..sessions.GetCount().unwrap_or(0) {
+                let Ok(control) = sessions.GetSession(index)
+                    .and_then(|session| session.cast::<IAudioSessionControl2>())
+                else { continue };
+                if control.GetState().ok() != Some(AudioSessionStateActive) { continue; }
+                let Ok(pid) = control.GetProcessId() else { continue };
+                if crate::ducking::process_name(pid).as_deref() == Some("spotify") {
+                    return Some(pid);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler)]
+struct ProcessActivation(std::sync::mpsc::Sender<windows::core::Result<AgileReference<IAudioClient>>>);
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ProcessActivation_Impl {
+    fn ActivateCompleted(&self, operation: Ref<'_, IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
+        let result = (|| {
+            let mut status = HRESULT(0);
+            let mut interface = None;
+            unsafe { operation.ok()?.GetActivateResult(&mut status, &mut interface)?; }
+            status.ok()?;
+            AgileReference::new(&interface.ok_or_else(windows::core::Error::empty)?.cast::<IAudioClient>()?)
+        })();
+        let _ = self.0.send(result);
+        Ok(())
+    }
+}
+
+pub fn start_process_capture(pid: u32) -> IntensityCapture {
+    let shared = IntensityCapture::zeroed();
+    let output = shared.clone();
+    thread::spawn(move || {
+        if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok() {
+            if let Ok(stream) = open_process_capture(pid) {
+                capture_loop(stream, output.clone(), 2, 4, 44_100, false, false);
+            }
+            unsafe { CoUninitialize(); }
+        }
+        output.stop();
+    });
+    shared
+}
+
+fn open_process_capture(pid: u32) -> Result<CaptureStream> {
+    let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+        ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+            ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                TargetProcessId: pid,
+                ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+            },
+        },
+    };
+    // The process-loopback virtual endpoint uses the fixed PCM format from the WASAPI sample.
+    let format = WAVEFORMATEX {
+        wFormatTag: 1, nChannels: 2, nSamplesPerSec: 44_100, nAvgBytesPerSec: 176_400,
+        nBlockAlign: 4, wBitsPerSample: 16, cbSize: 0,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let handler: IActivateAudioInterfaceCompletionHandler = ProcessActivation(sender).into();
+    unsafe {
+        let mut value = PROPVARIANT::default();
+        let variant = &mut *value.Anonymous.Anonymous;
+        variant.vt = VT_BLOB;
+        variant.Anonymous.blob = BLOB {
+            cbSize: std::mem::size_of_val(&params) as u32,
+            pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+        };
+        let _operation = ActivateAudioInterfaceAsync(w!("VAD\\Process_Loopback"), &IAudioClient::IID, Some(&value), &handler)?;
+        let client = receiver.recv_timeout(Duration::from_secs(2))??.resolve()?;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, &format, None)?;
+        let capture = client.GetService()?;
+        client.Start()?;
+        Ok(CaptureStream { capture, _session: None, _client: client })
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows process loopback (build 20348 or later)"]
+fn activates_process_loopback_on_windows() -> Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
+    let result = open_process_capture(std::process::id()).map(drop);
+    unsafe { CoUninitialize(); }
+    result
+}
 
 /// Spawns a WASAPI loopback capture thread that continuously measures the
 /// loudness of everything playing on the default render endpoint (0..1).
@@ -61,6 +188,14 @@ fn spawn_loopback_capture(shared: IntensityCapture) -> Option<()> {
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).ok()?;
         let format = client.GetMixFormat().ok()?;
+        let tag = (*format).wFormatTag;
+        let subtype = if tag == 0xfffe && (*format).cbSize >= 22 {
+            let guid = (*format.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
+            guid
+        } else {
+            windows::core::GUID::from_u128((u128::from(tag) << 96) | 0x00000000_0000_0010_8000_00aa00389b71)
+        };
+        let float_samples = subtype == windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
         let channels = (*format).nChannels.max(1) as usize;
         let sample_rate = (*format).nSamplesPerSec;
         let block_align = (*format).nBlockAlign.max(1) as usize;
@@ -87,7 +222,7 @@ fn spawn_loopback_capture(shared: IntensityCapture) -> Option<()> {
         }
         client.Start().ok()?;
         let stream = CaptureStream { capture, _session: session, _client: client };
-        thread::spawn(move || capture_loop(stream, shared, channels, block_align, sample_rate));
+        thread::spawn(move || capture_loop(stream, shared, channels, block_align, sample_rate, float_samples, true));
     }
     Some(())
 }
@@ -138,19 +273,106 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
+fn decode_sample(bytes: &[u8], float_samples: bool) -> f64 {
+    let value = match (bytes, float_samples) {
+        ([a, b, c, d], true) => f32::from_le_bytes([*a, *b, *c, *d]) as f64,
+        ([a, b, c, d], false) => i32::from_le_bytes([*a, *b, *c, *d]) as f64 / 2147483648.0,
+        ([a, b, c], false) => i32::from_le_bytes([0, *a, *b, *c]) as f64 / 2147483648.0,
+        ([a, b], false) => i16::from_le_bytes([*a, *b]) as f64 / 32768.0,
+        ([a], false) => (*a as f64 - 128.0) / 128.0,
+        _ => 0.0,
+    };
+    if value.is_finite() { value.clamp(-1.0, 1.0) } else { 0.0 }
+}
+
+#[test]
+fn decodes_loopback_pcm_without_treating_integer_samples_as_float() {
+    assert_eq!(decode_sample(&0.25f32.to_le_bytes(), true), 0.25);
+    assert_eq!(decode_sample(&(-536_870_912i32).to_le_bytes(), false), -0.25);
+    assert_eq!(decode_sample(&[0, 0, 0x20], false), 0.25);
+    assert_eq!(decode_sample(&8192i16.to_le_bytes(), false), 0.25);
+    assert_eq!(decode_sample(&f32::NAN.to_le_bytes(), true), 0.0);
+}
+
+fn quantize_pair(pair: [f64; 2]) -> [i16; 2] {
+    pair.map(|value| (value.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+}
+
+struct WaveformBin {
+    min: [i16; 4],
+    max: [i16; 4],
+    energy: [f64; 3],
+    count: u32,
+}
+
+impl WaveformBin {
+    fn new() -> Self {
+        Self { min: [i16::MAX; 4], max: [i16::MIN; 4], energy: [0.; 3], count: 0 }
+    }
+
+    fn accept(&mut self, pair: [f64; 2], low: [f64; 2], middle: [f64; 2], limit: u32, out: &mut Vec<u8>) {
+        let [l, r] = pair;
+        let values = [l, r, (l + r) * 0.5, (r - l) * 0.5];
+        for (ch, value) in values.into_iter().enumerate() {
+            let value = (value * 32767.0).round() as i16;
+            self.min[ch] = self.min[ch].min(value);
+            self.max[ch] = self.max[ch].max(value);
+        }
+        for ch in 0..2 {
+            self.energy[0] += low[ch] * low[ch];
+            self.energy[1] += (middle[ch] - low[ch]).powi(2);
+            self.energy[2] += (pair[ch] - middle[ch]).powi(2);
+        }
+        self.count += 1;
+        if self.count < limit { return; }
+        for ch in 0..4 {
+            out.extend_from_slice(&self.min[ch].to_le_bytes());
+            out.extend_from_slice(&self.max[ch].to_le_bytes());
+        }
+        for energy in self.energy {
+            out.push(((energy / f64::from(self.count * 2)).sqrt().clamp(0., 1.) * 255.).round() as u8);
+        }
+        *self = Self::new();
+    }
+}
+
+#[test]
+fn waveform_bin_keeps_signed_peaks_and_stereo_channels() {
+    let mut bin = WaveformBin::new();
+    let mut bytes = Vec::new();
+    bin.accept([0.5, -0.5], [0.; 2], [0.; 2], 2, &mut bytes);
+    bin.accept([-1., 1.], [0.; 2], [0.; 2], 2, &mut bytes);
+    assert_eq!(bytes.len(), super::WAVEFORM_BIN_BYTES);
+    assert_eq!(i16::from_le_bytes([bytes[0], bytes[1]]), -32767);
+    assert_eq!(i16::from_le_bytes([bytes[6], bytes[7]]), 32767);
+    assert_eq!(i16::from_le_bytes([bytes[8], bytes[9]]), 0);
+    assert_eq!(i16::from_le_bytes([bytes[12], bytes[13]]), -16384);
+}
+
 fn capture_loop(
     stream: CaptureStream,
     shared: IntensityCapture,
     channels: usize,
     block_align: usize,
     sample_rate: u32,
+    float_samples: bool,
+    meter_bands: bool,
 ) {
     let capture = &stream.capture;
     let silent_flag = AUDCLNT_BUFFERFLAGS_SILENT.0 as u32;
     let mut envelope = 0.0f64;
     let mut ring = vec![0.0f32; FFT_SIZE];
     let mut ring_head = 0usize;
-    let mut energy_history: Vec<f64> = Vec::with_capacity(24);
+    let poll_ms = if meter_bands { SYSTEM_POLL_MS } else { RHYTHM_POLL_MS };
+    let poll = Duration::from_millis(poll_ms);
+    let smoothing_scale = poll_ms as f64 / RHYTHM_POLL_MS as f64;
+    let history_limit = (24 * RHYTHM_POLL_MS / poll_ms) as usize;
+    let mut energy_history = std::collections::VecDeque::with_capacity(history_limit);
+    let mut last_packet = None;
+    let mut latest_phase_update = Instant::now();
+    let envelope_release = 0.82_f64.powf(smoothing_scale);
+    let spectrum_mix = 1.0 - 0.75_f64.powf(smoothing_scale);
+    let centroid_mix = 1.0 - 0.70_f64.powf(smoothing_scale);
     let mut onset_intervals: Vec<f64> = Vec::with_capacity(8);
     let mut last_onset = Instant::now() - Duration::from_millis(600);
     let mut prev_onset: Option<Instant> = None;
@@ -158,9 +380,27 @@ fn capture_loop(
     let mut beat_phase = 1.0f64;
     let mut bands_smooth = [0.0f64; BAND_COUNT];
     let mut centroid_smooth = 0.5f64;
+    let mut low_pass = [0.0; 2];
+    let mut mid_pass = [0.0; 2];
+    let coefficient = |hz: f64| 1.0 - (-core::f64::consts::TAU * hz / f64::from(sample_rate.max(1))).exp();
+    let low_amount = coefficient(250.0);
+    let mid_amount = coefficient(2500.0);
+    let point_rate = if meter_bands { 13_600 } else { 6_800 };
+    let point_limit = if meter_bands { SYSTEM_STEREO_POINTS } else { 96 };
+    let point_stride = (sample_rate as usize / point_rate).max(1);
+    let wave_group = (sample_rate / 8000).max(1);
+    let mut wave_bin = WaveformBin::new();
+    let mut waveform = Vec::with_capacity(4096);
     while shared.is_active() {
+        let iteration = Instant::now();
+        waveform.clear();
         let mut sum = 0.0f64;
         let mut samples = 0usize;
+        let mut capture_end = 0;
+        let mut stereo = super::StereoMeter::default();
+        let mut left_power = 0.0;
+        let mut right_power = 0.0;
+        let mut cross_power = 0.0;
         unsafe {
             loop {
                 let Ok(packet) = capture.GetNextPacketSize() else { break };
@@ -170,25 +410,49 @@ fn capture_loop(
                 let mut data: *mut u8 = core::ptr::null_mut();
                 let mut frames: u32 = 0;
                 let mut flags: u32 = 0;
+                let mut qpc = 0;
                 if capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))
                     .is_err()
                 {
                     break;
                 }
                 if flags & silent_flag == 0 && !data.is_null() && frames > 0 {
+                    if qpc != 0 && flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0 {
+                        let end = qpc + u64::from(frames.saturating_sub(1)) * 10_000_000 / u64::from(sample_rate);
+                        capture_end = end.saturating_sub((FFT_SIZE as u64 / 2) * 10_000_000 / u64::from(sample_rate));
+                    }
                     let bytes_per_sample = block_align / channels;
                     for frame in 0..frames as usize {
                         let mut mono = 0.0f64;
+                        let mut pair = [0.0; 2];
                         for channel in 0..channels {
                             let offset = frame * block_align + channel * bytes_per_sample;
-                            if bytes_per_sample >= 4 {
-                                let bytes = [*data.add(offset), *data.add(offset + 1),
-                                    *data.add(offset + 2), *data.add(offset + 3)];
-                                mono += f32::from_bits(u32::from_le_bytes(bytes)) as f64;
-                            } else if bytes_per_sample == 2 {
-                                let bytes = [*data.add(offset), *data.add(offset + 1)];
-                                mono += i16::from_le_bytes(bytes) as f64 / 32768.0;
+                            let bytes = core::slice::from_raw_parts(data.add(offset), bytes_per_sample);
+                            let sample = decode_sample(bytes, float_samples);
+                            mono += sample;
+                            if channel < 2 { pair[channel] = sample; }
+                        }
+                        if channels == 1 { pair[1] = pair[0]; }
+                        let [left, right] = pair;
+                        stereo.left_peak = stereo.left_peak.max(left.abs());
+                        stereo.right_peak = stereo.right_peak.max(right.abs());
+                        left_power += left * left;
+                        right_power += right * right;
+                        cross_power += left * right;
+                        if meter_bands {
+                            for channel in 0..2 {
+                                low_pass[channel] += low_amount * (pair[channel] - low_pass[channel]);
+                                mid_pass[channel] += mid_amount * (pair[channel] - mid_pass[channel]);
+                            }
+                            wave_bin.accept(pair, low_pass, mid_pass, wave_group, &mut waveform);
+                        }
+                        if samples % point_stride == 0 && stereo.points.len() < point_limit {
+                            stereo.points.push(quantize_pair(pair));
+                            if meter_bands {
+                                stereo.band_points[0].push(quantize_pair(low_pass));
+                                stereo.band_points[1].push(quantize_pair(std::array::from_fn(|ch| mid_pass[ch] - low_pass[ch])));
+                                stereo.band_points[2].push(quantize_pair(std::array::from_fn(|ch| pair[ch] - mid_pass[ch])));
                             }
                         }
                         mono /= channels as f64;
@@ -203,13 +467,26 @@ fn capture_loop(
                 }
             }
         }
+        if samples > 0 {
+            last_packet = Some(iteration);
+        } else if meter_bands && last_packet.is_some_and(|time| iteration.duration_since(time) < Duration::from_millis(32)) {
+            // A 12 ms poll can land between WASAPI packets. Keep the latest plot briefly.
+            thread::sleep(poll.saturating_sub(iteration.elapsed()));
+            continue;
+        }
+        if !waveform.is_empty() {
+            if let Ok(mut queue) = shared.waveform.lock() { queue.append(&waveform, sample_rate / wave_group); }
+        }
+        let denominator = (left_power * right_power).sqrt();
+        if denominator > 1e-9 { stereo.correlation = (cross_power / denominator).clamp(-1.0, 1.0); }
+        if let Ok(mut snapshot) = shared.stereo.lock() { *snapshot = stereo; }
         let rms = if samples > 0 { (sum / samples as f64).sqrt() } else { 0.0 };
         // Envelope follower: instant attack, exponential release, so the value
         // jumps on each beat and decays between them.
         if rms > envelope {
             envelope = rms;
         } else {
-            envelope *= 0.82;
+            envelope *= envelope_release;
             if envelope < rms {
                 envelope = rms;
             }
@@ -227,10 +504,8 @@ fn capture_loop(
 
         // Beat onset detection on the short-term energy of this poll window.
         let energy = if samples > 0 { sum / samples as f64 } else { 0.0 };
-        energy_history.push(energy);
-        if energy_history.len() > 24 {
-            energy_history.remove(0);
-        }
+        if energy_history.len() == history_limit { energy_history.pop_front(); }
+        energy_history.push_back(energy);
         let avg_energy =
             energy_history.iter().sum::<f64>() / energy_history.len() as f64;
         let now = Instant::now();
@@ -255,7 +530,8 @@ fn capture_loop(
             prev_onset = Some(now);
         }
         // Beat phase ramps 0..1 between onsets, using the current BPM period.
-        beat_phase += POLL_MS as f64 / (60_000.0 / bpm_estimate);
+        beat_phase += now.duration_since(latest_phase_update).as_secs_f64() * bpm_estimate / 60.0;
+        latest_phase_update = now;
         if beat_phase > 1.0 {
             beat_phase = 1.0;
         }
@@ -268,18 +544,17 @@ fn capture_loop(
 
         // Spectral analysis on the last FFT_SIZE mono samples.
         if samples > 0 {
-            let mut re: Vec<f32> = (0..FFT_SIZE)
-                .map(|i| ring[(ring_head + i) % FFT_SIZE])
-                .collect();
-            let mut im = vec![0.0f32; FFT_SIZE];
+            let mut re: [f32; FFT_SIZE] = std::array::from_fn(|i| ring[(ring_head + i) % FFT_SIZE]);
+            let mut im = [0.0f32; FFT_SIZE];
             fft(&mut re, &mut im);
             let half = FFT_SIZE / 2;
-            let mut mags = vec![0.0f32; half];
+            let mut mags = [0.0f32; FFT_SIZE / 2];
             for k in 0..half {
                 mags[k] = (re[k] * re[k] + im[k] * im[k]).sqrt();
             }
             let island = crate::island_meter::levels(&mags, FFT_SIZE, sample_rate);
             for (band, value) in shared.island_bands.iter().zip(island) { band.store(value, Ordering::Relaxed); }
+            shared.capture_end_100ns.store(capture_end, Ordering::Release);
             // 16 log-spaced bands over bins 1..half. Map bin magnitudes through
             // a -70..-10 dB scale so they read as 0..1.
             let mut sum_mag = 0.0f64;
@@ -300,7 +575,7 @@ fn capture_loop(
                 }
                 let db = 20.0 * (mag_total / (high - low) as f64).log10().max(-90.0);
                 let band_01 = ((db + 70.0) / 60.0).clamp(0.0, 1.0);
-                bands_smooth[band] += (band_01 - bands_smooth[band]) * 0.25;
+                bands_smooth[band] += (band_01 - bands_smooth[band]) * spectrum_mix;
                 shared.bands[band].store(
                     (bands_smooth[band] * 10_000.0) as u32,
                     Ordering::Relaxed,
@@ -311,17 +586,18 @@ fn capture_loop(
             } else {
                 0.5
             };
-            centroid_smooth += (centroid_raw - centroid_smooth) * 0.3;
+            centroid_smooth += (centroid_raw - centroid_smooth) * centroid_mix;
             shared
                 .centroid
                 .store((centroid_smooth * 10_000.0) as u32, Ordering::Relaxed);
         } else {
             for band in shared.island_bands.iter() { band.store(0, Ordering::Relaxed); }
+            shared.capture_end_100ns.store(0, Ordering::Release);
             for band in 0..BAND_COUNT {
                 shared.bands[band].store(0, Ordering::Relaxed);
             }
         }
-        thread::sleep(Duration::from_millis(POLL_MS));
+        thread::sleep(poll.saturating_sub(iteration.elapsed()));
     }
 }
 
@@ -337,6 +613,8 @@ pub struct SystemMedia {
     selected: Option<GlobalSystemMediaTransportControlsSession>,
     selected_source: String,
     artwork_key: String,
+    timeline: crate::timeline::WindowsTimeline,
+    spotify_timeline: crate::timeline::SpotifySessionClock,
     artwork: Option<String>,
 }
 
@@ -351,6 +629,8 @@ impl SystemMedia {
             selected: None,
             selected_source: String::new(),
             artwork_key: String::new(),
+            timeline: crate::timeline::WindowsTimeline::default(),
+            spotify_timeline: crate::timeline::SpotifySessionClock::default(),
             artwork: None,
         })
     }
@@ -479,17 +759,31 @@ impl SystemMedia {
         let artist = media.Artist()?.to_string();
         let album = media.AlbumTitle()?.to_string();
         let app = session.SourceAppUserModelId()?.to_string();
-        let playing = playback.PlaybackStatus()?
-            == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        let status = playback.PlaybackStatus()?;
+        let playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
         let now = Utc::now();
-        let report_age_ms = timeline.LastUpdatedTime().map(|updated|
-            now.timestamp_millis() - (updated.UniversalTime / 10_000 - 11_644_473_600_000))
-            .unwrap_or(0);
+        let updated_at_ms = timeline.LastUpdatedTime().ok()
+            .map(|updated| updated.UniversalTime / 10_000 - 11_644_473_600_000)
+            .filter(|updated| *updated > 0);
         let rate = playback.PlaybackRate().ok().and_then(|value| value.Value().ok()).unwrap_or(1.0);
-        let duration_millis = timeline.EndTime()?.Duration / 10_000;
-        let position_millis = crate::timeline::project_position(timeline.Position()?.Duration / 10_000,
-            duration_millis, playing, rate, report_age_ms);
+        let reported_duration = timeline.EndTime()?.Duration / 10_000;
+        let raw = timeline.Position()?.Duration / 10_000;
         let artwork_key = format!("{app}\n{title}\n{artist}\n{album}");
+        let (position_millis, duration_millis, playing) = if super::is_spotify_app(&app) {
+            let report = crate::timeline::SessionPosition {
+                position: raw, updated_at_ms, rate, playing,
+                changing: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Changing,
+            };
+            let (position, playing) = self.spotify_timeline.update(
+                &artwork_key, report, reported_duration, now.timestamp_millis(), Instant::now(),
+            );
+            (position, self.spotify_timeline.duration(reported_duration), playing)
+        } else {
+            self.spotify_timeline = crate::timeline::SpotifySessionClock::default();
+            (self.timeline.position(
+                &artwork_key, raw, updated_at_ms, now.timestamp_millis(), reported_duration, playing, rate,
+            ), reported_duration, playing)
+        };
         if self.artwork_key != artwork_key || self.artwork.is_none() {
             self.artwork = Self::artwork_data(&media);
             self.artwork_key = artwork_key;

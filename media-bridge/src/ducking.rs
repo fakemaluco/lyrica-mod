@@ -43,3 +43,5 @@ impl Controller {
 
 #[cfg(target_os = "windows")]
 mod wasapi;
+#[cfg(target_os = "windows")]
+pub(crate) use wasapi::process_name;

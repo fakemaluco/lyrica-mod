@@ -231,7 +231,7 @@ fn session_id(control: &IAudioSessionControl2) -> Option<String> {
     }
 }
 
-fn process_name(pid: u32) -> Option<String> {
+pub(crate) fn process_name(pid: u32) -> Option<String> {
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut path = vec![0u16; 32768];

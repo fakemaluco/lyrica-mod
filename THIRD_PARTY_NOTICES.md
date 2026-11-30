@@ -30,6 +30,11 @@ copyright notices and licenses ship beside the fonts in the packaged font folder
 Sources: [Oswald](https://github.com/google/fonts/tree/main/ofl/oswald) and
 [Caveat](https://github.com/google/fonts/tree/main/ofl/caveat).
 
+JiAFK captions bundle Arimo under the SIL Open Font License 1.1. The license is
+shipped beside the font. The Brutalist JiAFK style also bundles Archivo Black under
+SIL Open Font License 1.1, with its own license next to the font. [Arimo](https://github.com/google/fonts/tree/main/ofl/arimo)
+· [Archivo Black](https://github.com/google/fonts/tree/main/ofl/archivoblack)
+
 ## Spicy Lyrics
 
 The Lyrica presentation is visually inspired by animation concepts and spring-based

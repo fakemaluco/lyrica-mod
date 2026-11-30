@@ -79,6 +79,7 @@ See [Privacy and data controls](docs/PRIVACY.md) for settings and details.
 
 - [User guide in Portuguese](docs/GUIDE.md)
 - [Cinematic world lyrics](docs/cinematic-lyrics.md)
+- [Rhythm Engine setup and design](docs/rhythm-engine.md)
 - [Project structure and build instructions](docs/DEVELOPMENT.md)
 - [License](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md)
 

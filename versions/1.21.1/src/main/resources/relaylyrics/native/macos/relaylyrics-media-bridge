@@ -1,0 +1,213 @@
+#!/bin/sh
+# Lyrica's macOS test bridge. Uses the operating system's JavaScript for Automation.
+
+jxa=$(cat <<'JXA'
+ObjC.import('AppKit');
+
+const players = [
+    { id: 'com.spotify.client', label: 'Spotify', spotify: true },
+    { id: 'com.apple.Music', label: 'Music', spotify: false }
+];
+
+function read(get, fallback) {
+    try {
+        const value = get();
+        return value === undefined || value === null ? fallback : value;
+    } catch (_) {
+        return fallback;
+    }
+}
+
+function selectPlayer() {
+    let paused;
+    for (const player of players) {
+        if ($.NSRunningApplication.runningApplicationsWithBundleIdentifier(player.id).count === 0) continue;
+        const app = Application(player.id);
+        const state = read(() => String(app.playerState()), '');
+        if (state === 'playing') return { player, app, state };
+        if (state === 'paused' && !paused) paused = { player, app, state };
+    }
+    return paused;
+}
+
+function snapshot(selection) {
+    const observedAt = new Date().toISOString();
+    const result = {
+        title: 'Nothing playing', artist: '', album: '', artworkUrl: null, spotifyUri: null, deviceName: null,
+        positionMillis: 0, durationMillis: 0, playing: false, volume: 0, shuffled: false,
+        repeatMode: 'off', liked: false, intensity: 0, beatPhase: 0, bpm: 0, spectralCentroid: .5,
+        intensityBands: [], observedAt, capabilities: {
+            playPause: false, previous: false, next: false, seek: false, volume: false,
+            shuffle: false, repeat: false, spotifyUri: false, deviceName: false
+        }
+    };
+    if (!selection) return result;
+    const { player, app, state } = selection;
+    const track = app.currentTrack;
+    const title = read(() => String(track.name()), '');
+    if (!title) return result;
+    const position = read(() => Number(app.playerPosition()), 0);
+    const duration = read(() => Number(track.duration()), 0);
+    const spotifyUri = player.spotify ? read(() => String(track.spotifyUrl()), null) : null;
+    return Object.assign(result, {
+        title,
+        artist: read(() => String(track.artist()), ''),
+        album: read(() => String(track.album()), ''),
+        artworkUrl: player.spotify ? read(() => String(track.artworkUrl()), null) : null,
+        spotifyUri,
+        deviceName: player.label,
+        positionMillis: Math.max(0, Math.round(position * 1000)),
+        durationMillis: Math.max(0, Math.round(duration * (player.spotify ? 1 : 1000))),
+        playing: state === 'playing',
+        volume: read(() => Number(app.soundVolume()) / 100, 0),
+        capabilities: {
+            playPause: true, previous: true, next: true, seek: true, volume: false,
+            shuffle: false, repeat: false, spotifyUri: !!spotifyUri, deviceName: true
+        }
+    });
+}
+
+function run(args) {
+    if (args[0] === 'snapshot') {
+        const current = snapshot(selectPlayer());
+        return JSON.stringify({ type: 'snapshot', activeSource: 'WINDOWS_MEDIA',
+            activeMediaApp: current.playing ? current.deviceName : null, snapshot: current });
+    }
+    const message = read(() => JSON.parse(args[1]), {});
+    if (message.type !== 'command' || !message.command || message.source === 'YOUTUBE_MUSIC') return '';
+    const selection = selectPlayer();
+    if (!selection) return '';
+    const app = selection.app;
+    const command = message.command;
+    switch (command.action) {
+        case 'PLAY_PAUSE': app.playpause(); break;
+        case 'PLAY': app.play(); break;
+        case 'PAUSE': app.pause(); break;
+        case 'NEXT': app.nextTrack(); break;
+        case 'PREVIOUS': app.previousTrack(); break;
+        case 'SEEK':
+            if (typeof command.value === 'number' && Number.isFinite(command.value)) {
+                app.playerPosition = Math.max(0, command.value / 1000);
+            }
+            break;
+    }
+    return '';
+}
+JXA
+)
+
+bindir=${0%/*}
+source_file="$bindir/lyrica-macos-rhythm.swift"
+native_helper="$bindir/lyrica-macos-rhythm"
+system_major=$(/usr/bin/sw_vers -productVersion)
+system_major=${system_major%%.*}
+isolated=false
+initial_stage=unsupported
+if [ "${system_major:-0}" -ge 13 ] && [ -f "$source_file" ] && /usr/bin/xcode-select -p >/dev/null 2>&1; then
+    isolated=true
+    initial_stage=idle
+elif [ "${system_major:-0}" -ge 13 ] && [ -f "$source_file" ]; then
+    initial_stage=tools_missing
+fi
+
+umask 077
+state=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/lyrica-audio.XXXXXX") || exit 1
+enabled="$state/enabled"
+
+capture_status() {
+    printf '{"type":"rhythm_capture_status","stage":"%s"}\n' "$1"
+}
+
+run_capture() {
+    if [ ! -x "$native_helper" ] || [ "$source_file" -nt "$native_helper" ]; then
+        capture_status compiling
+        out=$(/usr/bin/mktemp "$bindir/.lyrica-macos-rhythm.XXXXXX") || { capture_status build_error; exit 1; }
+        trap 'if [ -n "$compiler" ]; then kill "$compiler" 2>/dev/null; fi; rm -f "$out"; exit 0' HUP INT TERM
+        /usr/bin/xcrun swiftc -swift-version 5 -parse-as-library -O "$source_file" -o "$out" &
+        compiler=$!
+        if ! wait "$compiler"; then
+            capture_status build_error
+            printf '%s\n' 'Lyrica macOS: não foi possível compilar a captura. Confira o Xcode Command Line Tools no Mac.' >&2
+            rm -f "$out"
+            exit 1
+        fi
+        compiler=''
+        if ! chmod +x "$out" || ! mv -f "$out" "$native_helper"; then
+            capture_status build_error
+            rm -f "$out"
+            exit 1
+        fi
+    fi
+    capture_status opening
+    exec "$native_helper" "$1"
+}
+
+poll() {
+    capture=''
+    target=''
+    child=''
+    stop_capture() {
+        if [ -n "$capture" ]; then
+            kill "$capture" 2>/dev/null
+            wait "$capture" 2>/dev/null
+        fi
+        capture=''
+        target=''
+    }
+    trap 'stop_capture' USR1
+    trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; fi; stop_capture; exit 0' HUP INT TERM
+    while :; do
+        /usr/bin/osascript -l JavaScript -e "$jxa" snapshot >"$state/snapshot" &
+        child=$!
+        wait "$child"
+        child=''
+        if [ -s "$state/snapshot" ]; then
+            snapshot=$(cat "$state/snapshot")
+            printf '%s\n' "$snapshot"
+        else
+            snapshot=''
+        fi
+        next=''
+        if [ "$isolated" = true ] && [ -f "$enabled" ]; then
+            case "$snapshot" in
+                *'"activeMediaApp":"Spotify"'*) next='com.spotify.client' ;;
+                *'"activeMediaApp":"Music"'*) next='com.apple.Music' ;;
+            esac
+        fi
+        if [ "$target" != "$next" ]; then
+            stop_capture
+            if [ -n "$next" ] && [ -f "$enabled" ]; then
+                target="$next"
+                run_capture "$target" &
+                capture=$!
+                if [ ! -f "$enabled" ]; then stop_capture; fi
+            fi
+        fi
+        sleep 0.75 &
+        child=$!
+        wait "$child"
+        child=''
+    done
+}
+
+printf '{"type":"rhythm_protocol","version":1,"isolated":%s,"systemAudio":false}\n' "$isolated"
+capture_status "$initial_stage"
+poll &
+poller=$!
+trap 'kill "$poller" 2>/dev/null; wait "$poller" 2>/dev/null; rm -f "$state/snapshot" "$enabled"; rmdir "$state"' EXIT
+trap 'exit 0' HUP INT TERM
+
+while IFS= read -r message; do
+    case "$message" in
+        *'"type":"command"'*) /usr/bin/osascript -l JavaScript -e "$jxa" control "$message" >/dev/null ;;
+        *'"type":"rhythm_audio_enabled"'*'"enabled":true'*|*'"enabled":true'*'"type":"rhythm_audio_enabled"'*)
+            if [ "$isolated" = true ] && [ ! -f "$enabled" ]; then
+                capture_status waiting_player
+                : >"$enabled"
+            fi ;;
+        *'"type":"rhythm_audio_enabled"'*)
+            rm -f "$enabled"
+            kill -USR1 "$poller" 2>/dev/null
+            capture_status "$initial_stage" ;;
+    esac
+done

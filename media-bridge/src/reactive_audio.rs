@@ -1,10 +1,11 @@
 use crate::platform::IntensityCapture;
 use serde_json::json;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::sync::{Arc, RwLock, atomic::{AtomicBool, Ordering}};
 use std::thread;
 use std::time::Duration;
 
-/// Publishes five existing meter values; this never opens a device or performs an FFT.
+/// Publishes meter snapshots; this never opens a device or performs an FFT.
 pub struct ReactiveAudioStream {
     source: RwLock<IntensityCapture>,
     enabled: AtomicBool,
@@ -12,20 +13,27 @@ pub struct ReactiveAudioStream {
 }
 
 impl ReactiveAudioStream {
-    pub fn start() -> Arc<Self> {
+    pub fn start(event: &'static str) -> Arc<Self> {
         let stream = Arc::new(Self {
             source: RwLock::new(IntensityCapture::zeroed()),
             enabled: AtomicBool::new(false),
             running: AtomicBool::new(true),
         });
         let worker = stream.clone();
+        let system_audio = event == "audio_levels";
+        let interval = Duration::from_millis(if system_audio { 16 } else { 50 });
         thread::spawn(move || {
             while worker.running.load(Ordering::Relaxed) {
                 if worker.enabled.load(Ordering::Relaxed) {
-                    let levels = worker.source.read().ok().map(|source| pooled_levels(&source));
-                    if let Some(levels) = levels { crate::output(json!({"type": "audio_levels", "levels": levels})); }
+                    let frame = worker.source.read().ok().map(|source|
+                        (pooled_levels(&source), crate::platform::capture_age_nanos(&source),
+                         if system_audio { source.stereo.lock().ok().map(|frame| frame.clone()) } else { None },
+                         if system_audio { take_waveform(&source) } else { None }));
+                    if let Some((levels, age, stereo, waveform)) = frame {
+                        crate::output(json!({"type": event, "levels": levels, "capturedAgeNanos": age, "stereo": stereo, "waveform": waveform}));
+                    }
                 }
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(interval);
             }
         });
         stream
@@ -35,7 +43,17 @@ impl ReactiveAudioStream {
         if let Ok(mut current) = self.source.write() { *current = source; }
     }
     pub fn set_enabled(&self, enabled: bool) { self.enabled.store(enabled, Ordering::Relaxed); }
+    pub fn is_enabled(&self) -> bool { self.enabled.load(Ordering::Relaxed) }
     pub fn stop(&self) { self.running.store(false, Ordering::Relaxed); }
+}
+
+fn take_waveform(source: &IntensityCapture) -> Option<serde_json::Value> {
+    let (rate, bytes) = {
+        let mut queue = source.waveform.lock().ok()?;
+        if queue.bytes.is_empty() { return None; }
+        (queue.rate, std::mem::take(&mut queue.bytes))
+    };
+    Some(json!({"rate": rate, "bins": STANDARD.encode(bytes)}))
 }
 
 /// Read the unsmoothed calibrated bands; visual attack/release happens only once in Minecraft.

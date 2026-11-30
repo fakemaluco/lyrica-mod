@@ -18,15 +18,11 @@ allprojects {
 }
 
 subprojects {
-    if (name == "mod" || name == "mod-1.21.11" || name.startsWith("lyrics-popup")) {
+    if (path.startsWith(":versions:")) {
         tasks.withType<ProcessResources>().configureEach {
             if (name == "processResources") {
                 from(rootProject.file("THIRD_PARTY_NOTICES.md")) {
                     into("META-INF/lyrica")
-                }
-                from(rootProject.file("integrations/youtube-music-extension")) {
-                    include("manifest.json", "content.js", "background.js", "README.md")
-                    into("youtube-music-extension")
                 }
             }
         }

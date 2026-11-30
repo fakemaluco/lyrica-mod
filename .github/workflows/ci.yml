@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 jobs:
   java:
@@ -18,7 +19,8 @@ jobs:
           distribution: temurin
           java-version: "25"
       - uses: gradle/actions/setup-gradle@v4
-      - run: .\gradlew.bat build --no-daemon
+      - name: Build and test all four Minecraft targets
+        run: .\gradlew.bat :lyrics-popup:build :lyrics-popup-1.21.11:build :lyrics-popup-26.2:build :lyrics-popup-26.3:build :shared-protocol:build :lyrics-engine:build --no-daemon --stacktrace
 
   rust:
     runs-on: windows-latest
@@ -30,13 +32,3 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked
       - run: cargo build --release --locked
-
-  youtube-companion:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - run: node --test background.test.cjs content.test.cjs
-        working-directory: integrations/youtube-music-extension

@@ -7,4 +7,11 @@ pluginManagement {
 }
 
 rootProject.name = "lyrica"
-include("shared-protocol", "lyrics-engine", "lyrics-popup", "lyrics-popup-1.21.11", "lyrics-popup-26.2", "lyrics-popup-26.3")
+include(
+    ":core:protocol",
+    ":core:engine",
+    ":versions:1.21.1",
+    ":versions:1.21.11",
+    ":versions:26.2",
+    ":versions:26.3",
+)
